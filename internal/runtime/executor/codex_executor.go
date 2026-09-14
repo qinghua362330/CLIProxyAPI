@@ -1,5 +1,6 @@
 package executor
 
+<<<<<<< HEAD
 import (
 	"bufio"
 	"bytes"
@@ -237,6 +238,9 @@ func codexTerminalErrorIsContextLength(body []byte) bool {
 		strings.Contains(message, "context length") ||
 		strings.Contains(message, "too many tokens")
 }
+=======
+import "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
+>>>>>>> upstream/main
 
 // CodexExecutor is a stateless executor for Codex (OpenAI Responses API entrypoint).
 // If api_key is unavailable on auth, it falls back to legacy via ClientAdapter.
@@ -248,6 +252,7 @@ func NewCodexExecutor(cfg *config.Config) *CodexExecutor { return &CodexExecutor
 
 func (e *CodexExecutor) Identifier() string { return "codex" }
 
+<<<<<<< HEAD
 func translateCodexRequestPair(from, to sdktranslator.Format, model string, originalPayload, payload []byte, stream bool) ([]byte, []byte) {
 	if bytes.Equal(originalPayload, payload) {
 		body := sdktranslator.TranslateRequest(from, to, model, payload, stream)
@@ -2161,4 +2166,8 @@ func (e *CodexExecutor) resolveCodexConfig(auth *cliproxyauth.Auth) *config.Code
 		}
 	}
 	return nil
+=======
+func (e *CodexExecutor) modelLevelCooling() bool {
+	return e != nil && e.cfg != nil && e.cfg.Codex.ModelLevelCooling
+>>>>>>> upstream/main
 }
