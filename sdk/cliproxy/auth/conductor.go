@@ -1,35 +1,15 @@
 package auth
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"math/rand/v2"
 	"net/http"
-	"path/filepath"
-	"sort"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/home"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/logging"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/thinking"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
-	coreusage "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v7/sdk/translator"
-	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/sjson"
 )
 
 // ProviderExecutor defines the contract required by Manager to execute provider calls.
@@ -62,101 +42,6 @@ type ExecutionSessionCloser interface {
 	CloseExecutionSession(sessionID string)
 }
 
-const (
-	homeAuthCountMetadataKey = "__cliproxy_home_auth_count"
-	// CloseAllExecutionSessionsID asks an executor to release all active execution sessions.
-	// Executors that do not support this marker may ignore it.
-	CloseAllExecutionSessionsID = "__all_execution_sessions__"
-)
-
-// RefreshEvaluator allows runtime state to override refresh decisions.
-type RefreshEvaluator interface {
-	ShouldRefresh(now time.Time, auth *Auth) bool
-}
-
-const (
-	refreshCheckInterval  = 5 * time.Second
-	refreshMaxConcurrency = 16
-	refreshPendingBackoff = time.Minute
-	refreshFailureBackoff = 5 * time.Minute
-	// refreshIneffectiveBackoff throttles refresh attempts when an executor returns
-	// success but the auth still evaluates as needing refresh (e.g. token expiry
-	// wasn't updated). Without this guard, the auto-refresh loop can tight-loop and
-	// burn CPU at idle.
-	refreshIneffectiveBackoff = 30 * time.Second
-	quotaBackoffBase          = time.Second
-	quotaBackoffMax           = 30 * time.Minute
-	transientErrorCooldown    = time.Minute
-)
-
-var quotaCooldownDisabled atomic.Bool
-var transientErrorCooldownSeconds atomic.Int64
-
-// SetQuotaCooldownDisabled toggles quota cooldown scheduling globally.
-func SetQuotaCooldownDisabled(disable bool) {
-	quotaCooldownDisabled.Store(disable)
-}
-
-// SetTransientErrorCooldownSeconds configures cooldowns for 408/500/502/503/504.
-// 0 keeps the legacy default; negative values disable transient error cooldowns.
-func SetTransientErrorCooldownSeconds(seconds int) {
-	transientErrorCooldownSeconds.Store(int64(seconds))
-}
-
-func quotaCooldownDisabledForAuth(auth *Auth) bool {
-	return quotaCooldownDisabledForAuthWithConfig(auth, nil)
-}
-
-func quotaCooldownDisabledForAuthWithConfig(auth *Auth, cfg *internalconfig.Config) bool {
-	if auth != nil {
-		if override, ok := auth.DisableCoolingOverride(); ok {
-			return override
-		}
-		if providerCoolingDisabledForAuth(auth, cfg) {
-			return true
-		}
-	}
-	if cfg != nil && cfg.DisableCooling {
-		return true
-	}
-	return quotaCooldownDisabled.Load()
-}
-
-func providerCoolingDisabledForAuth(auth *Auth, cfg *internalconfig.Config) bool {
-	if auth == nil || cfg == nil {
-		return false
-	}
-	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
-	if provider == "" {
-		return false
-	}
-	providerKey := ""
-	compatName := ""
-	if auth.Attributes != nil {
-		providerKey = strings.TrimSpace(auth.Attributes["provider_key"])
-		compatName = strings.TrimSpace(auth.Attributes["compat_name"])
-	}
-	if providerKey == "" && compatName == "" && provider != "openai-compatibility" {
-		return false
-	}
-	if providerKey == "" {
-		providerKey = provider
-	}
-	entry := resolveOpenAICompatConfig(cfg, providerKey, compatName, provider)
-	return entry != nil && entry.DisableCooling
-}
-
-func nextTransientErrorRetryAfter(now time.Time) time.Time {
-	seconds := transientErrorCooldownSeconds.Load()
-	if seconds < 0 {
-		return time.Time{}
-	}
-	if seconds == 0 {
-		return now.Add(transientErrorCooldown)
-	}
-	return now.Add(time.Duration(seconds) * time.Second)
-}
-
 // Result captures execution outcome used to adjust auth state.
 type Result struct {
 	// AuthID references the auth that produced this result.
@@ -165,12 +50,22 @@ type Result struct {
 	Provider string
 	// Model is the upstream model identifier used for the request.
 	Model string
+	// RouteModel is the requested logical route model before alias resolution.
+	RouteModel string
 	// Success marks whether the execution succeeded.
 	Success bool
 	// RetryAfter carries a provider supplied retry hint (e.g. 429 retryDelay).
 	RetryAfter *time.Duration
+	// CredentialScope indicates that the failure affects the whole credential across models (e.g. Anthropic 5h/7d unified limits).
+	CredentialScope bool
 	// Error describes the failure when Success is false.
 	Error *Error
+	// Options carries execution request options (headers, metadata, etc.) for result tracking.
+	Options cliproxyexecutor.Options
+	// SkipQuotaObservation reports that this result must not replace the last
+	// observed watermark. Count-tokens requests reuse the credential but are not
+	// generation traffic; their response headers are not a generation snapshot.
+	SkipQuotaObservation bool
 }
 
 // Selector chooses an auth candidate for execution.
@@ -215,23 +110,54 @@ func (NoopHook) OnAuthUpdated(context.Context, *Auth) {}
 // OnResult implements Hook.
 func (NoopHook) OnResult(context.Context, Result) {}
 
+// ResultPolicy allows inspecting and mutating an execution result before in-memory quota mutations,
+// cooldown persistence, and scheduler/registry publishing.
+// Implementations of ResultPolicy must be safe for concurrent use by multiple goroutines.
+type ResultPolicy interface {
+	ApplyResultPolicy(ctx context.Context, result Result) Result
+}
+
+// ResultPolicyFunc enables using a plain function as a ResultPolicy.
+type ResultPolicyFunc func(ctx context.Context, result Result) Result
+
+// ApplyResultPolicy calls f(ctx, result).
+func (f ResultPolicyFunc) ApplyResultPolicy(ctx context.Context, result Result) Result {
+	return f(ctx, result)
+}
+
+type resultPolicyHolder struct {
+	policy ResultPolicy
+}
+
 // Manager orchestrates auth lifecycle, selection, execution, and persistence.
 type Manager struct {
-	store         Store
-	cooldownStore CooldownStateStore
-	executors     map[string]ProviderExecutor
-	selector      Selector
-	hook          Hook
-	mu            sync.RWMutex
-	auths         map[string]*Auth
-	scheduler     *authScheduler
+	store                     Store
+	cooldownStore             CooldownStateStore
+	pendingCooldownStateStore CooldownStateStore
+	executors                 map[string]ProviderExecutor
+	selector                  Selector
+	hook                      Hook
+	resultPolicy              atomic.Pointer[resultPolicyHolder]
+	mu                        sync.RWMutex
+	selectorMu                sync.Mutex
+	configCooldownMu          sync.Mutex
+	auths                     map[string]*Auth
+	authEpochs                map[string]uint64
+	scheduler                 *authScheduler
 	// pluginScheduler runs outside m.mu before falling back to native selection.
 	pluginScheduler PluginScheduler
-	// homeRuntimeAuths caches auths returned by Home so websocket sessions can
-	// reuse an established upstream credential without dispatching every turn.
+	// homeRuntimeAuths retains legacy session auth lookups for non-execution callers.
 	homeRuntimeAuths map[string]map[string]*Auth
+	// homeRuntimeAuthOwners prevents a stale selection from clearing a replacement auth.
+	homeRuntimeAuthOwners map[string]map[string]*HomeDispatchSelection
+	// homeSessionSelections owns retained Home selections for websocket sessions.
+	homeSessionSelections map[string]map[homeSessionSelectionKey]*HomeDispatchSelection
+	homeSessionLocks      sync.Map
+	homeSessionAliases    homeSessionAliasCache
 	// providerOffsets tracks per-model provider rotation state for multi-provider routing.
-	providerOffsets map[string]int
+	providerOffsets             map[string]int
+	homeDispatchBundle          atomic.Pointer[HomeDispatchBundle]
+	homeInFlightPublisherConfig atomic.Pointer[HomeInFlightPublisherConfig]
 
 	// Retry controls request retry behavior.
 	requestRetry        atomic.Int32
@@ -241,9 +167,8 @@ type Manager struct {
 	// oauthModelAlias stores global OAuth model alias mappings (alias -> upstream name) keyed by channel.
 	oauthModelAlias atomic.Value
 
-	// apiKeyModelAlias caches resolved model alias mappings for API-key auths.
-	// Keyed by auth.ID, value is alias(lower) -> upstream model (including suffix).
-	apiKeyModelAlias atomic.Value
+	// apiKeyModelRouting atomically publishes per-auth aliases and configured capabilities.
+	apiKeyModelRouting atomic.Value
 
 	// modelPoolOffsets tracks per-auth alias pool rotation state.
 	modelPoolOffsets map[string]int
@@ -263,6 +188,8 @@ type Manager struct {
 	// refreshLocks serializes credential refresh per auth ID so concurrent
 	// 401 recoveries and auto-refresh workers do not race the same refresh_token.
 	refreshLocks sync.Map
+	// persistLocks serializes disk persistence per auth ID and guards against out-of-order writes.
+	persistLocks sync.Map
 }
 
 // NewManager constructs a manager with optional custom selector and hook.
@@ -274,304 +201,51 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 		hook = NoopHook{}
 	}
 	manager := &Manager{
-		store:            store,
-		executors:        make(map[string]ProviderExecutor),
-		selector:         selector,
-		hook:             hook,
-		auths:            make(map[string]*Auth),
-		homeRuntimeAuths: make(map[string]map[string]*Auth),
-		providerOffsets:  make(map[string]int),
-		modelPoolOffsets: make(map[string]int),
+		store:                 store,
+		executors:             make(map[string]ProviderExecutor),
+		selector:              selector,
+		hook:                  hook,
+		auths:                 make(map[string]*Auth),
+		authEpochs:            make(map[string]uint64),
+		homeRuntimeAuths:      make(map[string]map[string]*Auth),
+		homeRuntimeAuthOwners: make(map[string]map[string]*HomeDispatchSelection),
+		homeSessionSelections: make(map[string]map[homeSessionSelectionKey]*HomeDispatchSelection),
+		providerOffsets:       make(map[string]int),
+		modelPoolOffsets:      make(map[string]int),
 	}
 	// atomic.Value requires non-nil initial value.
 	manager.runtimeConfig.Store(&internalconfig.Config{})
-	manager.apiKeyModelAlias.Store(apiKeyModelAliasTable(nil))
+	manager.apiKeyModelRouting.Store(&apiKeyModelRoutingSnapshot{config: &internalconfig.Config{}})
+	defaultInFlightConfig, errInFlightConfig := HomeInFlightPublisherConfigFromConfig(internalconfig.DefaultCredentialInFlightConfig())
+	if errInFlightConfig == nil {
+		manager.ApplyHomeInFlightPublisherConfig(defaultInFlightConfig)
+	}
 	manager.scheduler = newAuthScheduler(selector)
 	return manager
 }
 
-func (m *Manager) SetPluginScheduler(scheduler PluginScheduler) {
+// SetResultPolicy sets an execution result policy invoked before in-memory quota mutations and persistence.
+func (m *Manager) SetResultPolicy(policy ResultPolicy) {
 	if m == nil {
 		return
 	}
-	m.mu.Lock()
-	m.pluginScheduler = scheduler
-	m.mu.Unlock()
-}
-
-func (m *Manager) hasPluginScheduler() bool {
-	if m == nil {
-		return false
-	}
-	m.mu.RLock()
-	scheduler := m.pluginScheduler
-	m.mu.RUnlock()
-	if scheduler == nil {
-		return false
-	}
-	if state, ok := scheduler.(pluginSchedulerState); ok {
-		return state.HasScheduler()
-	}
-	return true
-}
-
-func isBuiltInSelector(selector Selector) bool {
-	switch selector.(type) {
-	case *RoundRobinSelector, *FillFirstSelector:
-		return true
-	default:
-		return false
-	}
-}
-
-func (m *Manager) syncSchedulerFromSnapshot(auths []*Auth) {
-	if m == nil || m.scheduler == nil {
+	if policy == nil {
+		m.resultPolicy.Store(nil)
 		return
 	}
-	m.scheduler.rebuild(auths)
+	m.resultPolicy.Store(&resultPolicyHolder{policy: policy})
 }
 
-func (m *Manager) syncScheduler() {
-	if m == nil || m.scheduler == nil {
-		return
-	}
-	m.syncSchedulerFromSnapshot(m.snapshotAuths())
-}
-
-func (m *Manager) snapshotAuths() []*Auth {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]*Auth, 0, len(m.auths))
-	for _, a := range m.auths {
-		out = append(out, a.Clone())
-	}
-	return out
-}
-
-// RefreshSchedulerEntry re-upserts a single auth into the scheduler so that its
-// supportedModelSet is rebuilt from the current global model registry state.
-// This must be called after models have been registered for a newly added auth,
-// because the initial scheduler.upsertAuth during Register/Update runs before
-// registerModelsForAuth and therefore snapshots an empty model set.
-func (m *Manager) RefreshSchedulerEntry(authID string) {
-	if m == nil || m.scheduler == nil || authID == "" {
-		return
-	}
-	m.mu.RLock()
-	auth, ok := m.auths[authID]
-	if !ok || auth == nil {
-		m.mu.RUnlock()
-		return
-	}
-	snapshot := auth.Clone()
-	m.mu.RUnlock()
-	m.scheduler.upsertAuth(snapshot)
-}
-
-// RefreshSchedulerAll rebuilds scheduler entries for every known auth.
-func (m *Manager) RefreshSchedulerAll() {
-	if m == nil {
-		return
-	}
-	m.mu.RLock()
-	ids := make([]string, 0, len(m.auths))
-	for id := range m.auths {
-		ids = append(ids, id)
-	}
-	m.mu.RUnlock()
-	for _, id := range ids {
-		m.RefreshSchedulerEntry(id)
-	}
-}
-
-// ReconcileRegistryModelStates aligns per-model runtime state with the current
-// registry snapshot for one auth.
-//
-// Supported models are reset to a clean state because re-registration already
-// cleared the registry-side cooldown/suspension snapshot. ModelStates for
-// models that are no longer present in the registry are pruned entirely so
-// renamed/removed models cannot keep auth-level status stale.
-func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID string) {
-	if m == nil || authID == "" {
-		return
-	}
-
-	supportedModels := registry.GetGlobalRegistry().GetModelsForClient(authID)
-	supported := make(map[string]struct{}, len(supportedModels))
-	for _, model := range supportedModels {
-		if model == nil {
-			continue
-		}
-		modelKey := canonicalModelKey(model.ID)
-		if modelKey == "" {
-			continue
-		}
-		supported[modelKey] = struct{}{}
-	}
-
-	var snapshot *Auth
-	now := time.Now()
-
-	m.mu.Lock()
-	auth, ok := m.auths[authID]
-	if ok && auth != nil && len(auth.ModelStates) > 0 {
-		changed := false
-		for modelKey, state := range auth.ModelStates {
-			baseModel := canonicalModelKey(modelKey)
-			if baseModel == "" {
-				baseModel = strings.TrimSpace(modelKey)
-			}
-			if _, supportedModel := supported[baseModel]; !supportedModel {
-				// Drop state for models that disappeared from the current registry
-				// snapshot. Keeping them around leaks stale errors into auth-level
-				// status, management output, and websocket fallback checks.
-				delete(auth.ModelStates, modelKey)
-				changed = true
-				continue
-			}
-			if state == nil {
-				continue
-			}
-			if modelStateIsClean(state) {
-				continue
-			}
-			resetModelState(state, now)
-			changed = true
-		}
-		if len(auth.ModelStates) == 0 {
-			auth.ModelStates = nil
-		}
-		if changed {
-			updateAggregatedAvailability(auth, now)
-			if !hasModelError(auth, now) {
-				auth.LastError = nil
-				auth.StatusMessage = ""
-				auth.Status = StatusActive
-			}
-			auth.UpdatedAt = now
-			if errPersist := m.persist(ctx, auth); errPersist != nil {
-				logEntryWithRequestID(ctx).WithField("auth_id", auth.ID).Warnf("failed to persist auth changes during model state reconciliation: %v", errPersist)
-			}
-			snapshot = auth.Clone()
-		}
-	}
-	m.mu.Unlock()
-
-	if m.scheduler != nil && snapshot != nil {
-		m.scheduler.upsertAuth(snapshot)
-	}
-}
-
-func (m *Manager) SetSelector(selector Selector) {
-	if m == nil {
-		return
-	}
-	if selector == nil {
-		selector = &RoundRobinSelector{}
-	}
-	m.mu.Lock()
-	m.selector = selector
-	m.mu.Unlock()
-	if m.scheduler != nil {
-		m.scheduler.setSelector(selector)
-		m.syncScheduler()
-	}
-}
-
-// SetStore swaps the underlying persistence store.
-func (m *Manager) SetStore(store Store) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.store = store
-}
-
-// SetCooldownStateStore swaps the independent runtime cooldown state store.
-func (m *Manager) SetCooldownStateStore(store CooldownStateStore) {
-	if m == nil {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.cooldownStore = store
-}
-
-// SetRoundTripperProvider register a provider that returns a per-auth RoundTripper.
-func (m *Manager) SetRoundTripperProvider(p RoundTripperProvider) {
-	m.mu.Lock()
-	m.rtProvider = p
-	m.mu.Unlock()
-}
-
-// SetConfig updates the runtime config snapshot used by request-time helpers.
-// Callers should provide the latest config on reload so per-credential alias mapping stays in sync.
-func (m *Manager) SetConfig(cfg *internalconfig.Config) {
-	if m == nil {
-		return
-	}
-	if cfg == nil {
-		cfg = &internalconfig.Config{}
-	}
-	m.runtimeConfig.Store(cfg)
-	clearedCooldowns := m.clearDisabledCooldownStates(cfg)
-	if !cfg.Home.Enabled {
-		m.clearHomeRuntimeAuths()
-	}
-	m.rebuildAPIKeyModelAliasFromRuntimeConfig()
-	if clearedCooldowns {
-		m.persistCooldownStates(context.Background())
-	}
-}
-
-func (m *Manager) cooldownDisabledForAuth(auth *Auth) bool {
-	if m == nil {
-		return quotaCooldownDisabledForAuth(auth)
-	}
-	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
-	return quotaCooldownDisabledForAuthWithConfig(auth, cfg)
-}
-
-func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
-	if m == nil {
-		return false
-	}
-	now := time.Now()
-	snapshots := make([]*Auth, 0)
-	m.mu.Lock()
-	for _, auth := range m.auths {
-		if auth == nil {
-			continue
-		}
-		if !quotaCooldownDisabledForAuthWithConfig(auth, cfg) && !auth.Disabled && auth.Status != StatusDisabled {
-			continue
-		}
-		if clearCooldownStateForAuth(auth, now) {
-			snapshots = append(snapshots, auth.Clone())
-		}
-	}
-	m.mu.Unlock()
-
-	if m.scheduler != nil {
-		for _, snapshot := range snapshots {
-			m.scheduler.upsertAuth(snapshot)
-		}
-	}
-	return len(snapshots) > 0
-}
-
-// RestoreCooldownStates restores unexpired persisted cooldown records into registered auths.
-func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
+// ResultPolicy returns the current execution result policy, or nil if none is configured.
+func (m *Manager) ResultPolicy() ResultPolicy {
 	if m == nil {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	m.mu.RLock()
-	store := m.cooldownStore
-	m.mu.RUnlock()
-	if store == nil {
+	holder := m.resultPolicy.Load()
+	if holder == nil {
 		return nil
 	}
+<<<<<<< HEAD
 	records, errLoad := store.Load(ctx)
 	if errLoad != nil {
 		return errLoad
@@ -6622,4 +6296,7 @@ func (m *Manager) HttpRequest(ctx context.Context, auth *Auth, req *http.Request
 		return nil, &Error{Code: "provider_not_found", Message: "executor not registered for provider: " + providerKey}
 	}
 	return exec.HttpRequest(ctx, auth, req)
+=======
+	return holder.policy
+>>>>>>> upstream/main
 }
